@@ -24,3 +24,6 @@ Thumbs.db
 
 # Exported scenarios (runtime artifacts)
 scenarios/
+
+# Video streaming: received-segment caches and uploaded videos
+media/

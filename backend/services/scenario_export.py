@@ -19,11 +19,15 @@ import io
 import re
 import tarfile
 import textwrap
+from pathlib import Path
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from backend.services.docker_manager import DockerManager
+
+# The video agent shipped into exported images (see docker/dtnvideo/).
+_AGENT_SOURCE = Path(__file__).resolve().parents[2] / "docker" / "dtnvideo" / "dtnvideo.py"
 
 # Subnet range for exported scenarios (10.x.x.x avoids Docker's 172.x auto-allocation)
 _EXPORT_SUBNET_PREFIX = "10.40"
@@ -56,7 +60,7 @@ def generate_dockerfile() -> str:
 
         # ION-DTN source pin — reproducible build, no "clone git HEAD" risk.
         # Override with: docker build --build-arg ION_REF=<tag-or-commit> ...
-        ARG ION_REF=ion-open-source-4.1.3
+        ARG ION_REF=ion-open-source-4.2.0
 
         # Install build dependencies and runtime tools
         RUN apt-get update && apt-get install -y --no-install-recommends \\
@@ -74,6 +78,12 @@ def generate_dockerfile() -> str:
             make install && \\
             ldconfig && \\
             rm -rf /opt/ion
+
+        # Video streaming tools (stream.sh): ffmpeg + python3 agent + overlay font
+        RUN apt-get update && apt-get install -y --no-install-recommends \\
+            ffmpeg python3 fonts-dejavu-core \\
+            && rm -rf /var/lib/apt/lists/*
+        COPY dtnvideo.py /opt/dtnvideo/dtnvideo.py
 
         LABEL ion.ref="${ION_REF}"
 
@@ -505,6 +515,78 @@ def generate_recv_script(scenario_name: str) -> str:
     """)
 
 
+def generate_stream_script(scenario_name: str) -> str:
+    prefix = _safe_prefix(scenario_name)
+    return textwrap.dedent(f"""\
+        #!/bin/bash
+        # stream.sh — Stream video between two nodes over DTN.
+        #
+        # The source node encodes a test pattern into 2-second H.264 segments
+        # and sends each one as a bundle (bpsendfile); the destination node
+        # reassembles them (bprecvfile). Disrupt a link meanwhile to watch ION
+        # store and forward the video. The result is saved as a playable .ts.
+        #
+        # Usage: ./stream.sh <from> <to> [seconds] [bitrate_kbps] [ttl_seconds]
+        #   ./stream.sh 1 3            # 60 s at 400 kbit/s
+        #   ./stream.sh 1 3 120 800    # 120 s at 800 kbit/s
+        # Ctrl+C stops the sender early (what was sent is still delivered).
+
+        FROM="$1"; TO="$2"; SECS="${{3:-60}}"; KBPS="${{4:-400}}"; TTL="${{5:-600}}"
+        for v in "$FROM" "$TO" "$SECS" "$KBPS" "$TTL"; do
+            if ! [[ "$v" =~ ^[0-9]+$ ]]; then
+                echo "Usage: $0 <from> <to> [seconds] [bitrate_kbps] [ttl_seconds]"; exit 1
+            fi
+        done
+        SRC="{prefix}_n$FROM"; DST="{prefix}_n$TO"
+        for c in "$SRC" "$DST"; do
+            docker inspect "$c" &>/dev/null || {{ echo "✘ $c not found. Is the scenario running?"; exit 1; }}
+        done
+
+        ID=$(( $(date +%s) % 100000 + 1 ))
+        SVC=$((1000 + ID))
+        DIR="/ion-runtime/video/$ID"
+        AGENT="python3 /opt/dtnvideo/dtnvideo.py"
+        OUT="recording_${{ID}}_n${{FROM}}_to_n${{TO}}.ts"
+
+        docker exec -i "$SRC" bpadmin <<< "a endpoint ipn:$FROM.$SVC q" >/dev/null
+        docker exec -i "$DST" bpadmin <<< "a endpoint ipn:$TO.$SVC q" >/dev/null
+        docker exec -d "$DST" $AGENT recv --dir "$DIR" --stream "$ID" --service "$SVC" --node "$TO"
+        sleep 2
+        docker exec -d "$SRC" $AGENT send --dir "$DIR" --stream "$ID" --service "$SVC" \\
+            --src "$FROM" --dst "$TO" --duration "$SECS" --bitrate "$KBPS" --ttl "$TTL" \\
+            --label "#$ID N$FROM -> N$TO"
+
+        field() {{ grep -o "\\"$1\\":[^,}}]*" | head -1 | cut -d: -f2 | tr -d '"'; }}
+        poll() {{ docker exec "$1" $AGENT poll --dir "$DIR" --role "$2" --max-bytes 0; }}
+        trap 'echo; echo "Stopping sender..."; docker exec "$SRC" $AGENT stop --dir "$DIR" --role send >/dev/null' INT
+
+        echo "=== Streaming N$FROM -> N$TO for $SECS s ($KBPS kbit/s, TTL $TTL s) ==="
+        while true; do
+            S=$(poll "$SRC" send); R=$(poll "$DST" recv)
+            SENT=$(echo "$S" | field sent); STATUS=$(echo "$S" | field status)
+            RECV=$(echo "$R" | field received)
+            printf "\\r  sender: %-10s sent: %-5s received: %-5s" "$STATUS" "${{SENT:-0}}" "${{RECV:-0}}"
+            case "$STATUS" in finished|stopped|error) break ;; esac
+            sleep 2
+        done
+        trap - INT
+        echo
+        echo "Waiting for bundles still in the network (Ctrl+C to stop waiting)..."
+        trap 'break' INT
+        DEADLINE=$(( $(date +%s) + TTL + 15 ))
+        while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            RECV=$(poll "$DST" recv | field received)
+            [ "${{RECV:-0}}" -ge "${{SENT:-0}}" ] && break
+            printf "\\r  received %s / %s" "${{RECV:-0}}" "${{SENT:-0}}"; sleep 2
+        done
+        trap - INT
+        docker exec "$DST" $AGENT stop --dir "$DIR" --role recv >/dev/null
+        docker exec "$DST" sh -c "cat $DIR/rx/seg_*.ts" > "$OUT" 2>/dev/null
+        echo
+        echo "✔ Received ${{RECV:-0}} of ${{SENT:-0}} segments -> $OUT (play it with ffplay/VLC)"
+    """)
+
+
 def generate_readme(
     scenario_name: str,
     nodes: list[dict],
@@ -572,6 +654,7 @@ def generate_readme(
         | `send.sh` | `./send.sh <from> <to> [count] [interval]` | Send bundles periodically |
         | `recv.sh` | `./recv.sh <node>` | Print received bundles in real time |
         | `plot.sh` | `./plot.sh [node]` | Real-time bundle arrival plot (matplotlib) |
+        | `stream.sh` | `./stream.sh <from> <to> [seconds] [kbps]` | Stream video over DTN, save the recording |
         | `stop.sh` | `./stop.sh` | Tear down everything |
 
         ---
@@ -878,6 +961,8 @@ def build_export_archive(
     files["recv.sh"] = generate_recv_script(scenario_name)
     files["plot.sh"] = generate_plot_script()
     files["plot_bundles.py"] = generate_plot_bundles_py(scenario_name)
+    files["stream.sh"] = generate_stream_script(scenario_name)
+    files["dtnvideo.py"] = _AGENT_SOURCE.read_text()
     files["README.md"] = generate_readme(
         scenario_name, nodes_data, links_data, description
     )

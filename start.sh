@@ -107,6 +107,20 @@ echo "[ok] Python3 is available"
 
 # -- Step 1: Build Docker image (if needed) ------------------------------------
 IMAGE_NAME="ion-dtn-base"
+# Bump together with the ionmgr.image_version label in docker/Dockerfile.ion.
+REQUIRED_IMAGE_VERSION="2"
+if docker image inspect "$IMAGE_NAME" &>/dev/null; then
+    IMAGE_VERSION=$(docker image inspect \
+        -f '{{ index .Config.Labels "ionmgr.image_version" }}' "$IMAGE_NAME" 2>/dev/null || true)
+    [[ "$IMAGE_VERSION" == "<no value>" ]] && IMAGE_VERSION=""
+    if [[ "$IMAGE_VERSION" != "$REQUIRED_IMAGE_VERSION" ]]; then
+        echo "[i] Image '$IMAGE_NAME' is outdated (version '${IMAGE_VERSION:-none}', need"
+        echo "    '$REQUIRED_IMAGE_VERSION': pinned ION + video streaming tools) -- rebuilding."
+        echo "    Existing nodes keep the old image: recreate them to stream video"
+        echo "    (Export -> Clear All -> Import keeps your topology)."
+        FORCE_REBUILD=true
+    fi
+fi
 if [[ "$FORCE_REBUILD" == true ]] || ! docker image inspect "$IMAGE_NAME" &>/dev/null; then
     echo ""
     echo ">>> Building Docker image '$IMAGE_NAME' (this may take a few minutes)..."
@@ -119,13 +133,15 @@ fi
 # -- Step 2: Install Python dependencies --------------------------------------
 echo ""
 echo ">>> Installing Python dependencies..."
-pip install -q -r "${SCRIPT_DIR}/backend/requirements.txt"
+# Install for the SAME interpreter that runs the server (a bare 'pip' may
+# belong to a different Python than 'python3').
+python3 -m pip install -q -r "${SCRIPT_DIR}/backend/requirements.txt"
 echo "[ok] Dependencies installed"
 
 # -- Step 3: Create scenarios directory ----------------------------------------
 SCENARIOS_DIR="${SCRIPT_DIR}/scenarios"
-mkdir -p "$SCENARIOS_DIR"
-echo "[ok] Scenarios directory ready"
+mkdir -p "$SCENARIOS_DIR" "${SCRIPT_DIR}/media"
+echo "[ok] Scenarios and media directories ready"
 
 # -- Step 4: Start the server --------------------------------------------------
 echo ""

@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend import settings
-from backend.api import nodes, links, traffic, websocket, scenarios
+from backend.api import nodes, links, traffic, websocket, scenarios, streams
 from backend.api.deps import get_manager
 from backend.errors import (
     BackendTimeout,
@@ -23,6 +23,7 @@ from backend.errors import (
     ValidationError,
 )
 from backend.services.docker_manager import DockerManager
+from backend.services.video import VideoStreamService
 
 log = logging.getLogger("dtn_manager")
 
@@ -30,6 +31,10 @@ log = logging.getLogger("dtn_manager")
 # Shared Docker manager instance. Construction runs reconcile(), adopting any
 # live labeled resources left by a prior (possibly crashed) session.
 docker_manager = DockerManager()
+
+# Video streaming between nodes. The manager notifies it when nodes disappear.
+video_service = VideoStreamService(docker_manager, settings.MEDIA_DIR)
+docker_manager.video = video_service
 
 
 @asynccontextmanager
@@ -42,19 +47,28 @@ async def lifespan(app: FastAPI):
           f"{len(docker_manager.links)} link(s) from live Docker state")
 
     app.state.manager = docker_manager
+    app.state.video = video_service
+    try:
+        adopted = await asyncio.to_thread(video_service.reconcile)
+        if adopted:
+            print(f"  Re-adopted {adopted} video stream(s) from the nodes")
+    except Exception as e:
+        log.warning("video reconcile failed: %s", e)
 
     # One background poller owns per-node stats so docker load is O(1)/interval
     # regardless of how many websocket clients are connected.
     app.state.stats_snapshot = {}
     poller = asyncio.create_task(_stats_poller(app))
+    video_poller = asyncio.create_task(_video_poller())
     try:
         yield
     finally:
-        poller.cancel()
-        try:
-            await poller
-        except asyncio.CancelledError:
-            pass
+        for task in (poller, video_poller):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         # Resource lifecycle is decoupled from process lifecycle: a clean
         # shutdown PRESERVES the topology by default so a restart re-adopts it.
         if settings.CLEANUP_ON_EXIT:
@@ -74,6 +88,16 @@ async def _stats_poller(app: FastAPI, interval: float = 2.0):
             app.state.stats_snapshot = {str(k): v for k, v in stats.items()}
         except Exception as e:  # never let the poller die silently
             log.warning("stats poller error: %s", e)
+        await asyncio.sleep(interval)
+
+
+async def _video_poller(interval: float = 1.0):
+    """Pull stream progress from the node agents and advance playout buffers."""
+    while True:
+        try:
+            await asyncio.to_thread(video_service.sync_all)
+        except Exception as e:
+            log.warning("video poller error: %s", e)
         await asyncio.sleep(interval)
 
 
@@ -147,6 +171,7 @@ app.include_router(links.router)
 app.include_router(traffic.router)
 app.include_router(websocket.router)
 app.include_router(scenarios.router)
+app.include_router(streams.router)
 
 
 # Topology endpoint

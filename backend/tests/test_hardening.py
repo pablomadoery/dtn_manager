@@ -41,6 +41,34 @@ class TestAdminParsers(unittest.TestCase):
         self.assertIsNone(parse_plan_line("no match here"))
 
 
+class TestBpstatsParser(unittest.TestCase):
+    # Verbatim ion.log output of `bpstats` on ION 4.2.0: an older block
+    # followed by the latest one (whose numbers must win).
+    FIXTURE = """\
+[2026/12/03-19:30:00] [x] src from 1970/01/01-00:00:00 to 2026/12/03-19:30:00: (0) 0 0 (1) 5 500 (2) 0 0 (+) 5 500
+[2026/12/03-19:30:00] [x] fwd from 1970/01/01-00:00:00 to 2026/12/03-19:30:00: (0) 0 0 (1) 0 0 (2) 0 0 (+) 5 500
+[2026/12/03-19:30:00] [x] exp from 1970/01/01-00:00:00 to 2026/12/03-19:30:00: (0) 0 0 (1) 0 0 (2) 0 0 (+) 0 0
+[2026/12/03-19:34:05] [i] bpsendfile sent '/ion-runtime/video/1/out/b000001_1.dtnv', size 90428.
+[2026/12/03-19:34:06] [x] src from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 103 8750905 (2) 0 0 (+) 103 8750905
+[2026/12/03-19:34:06] [x] fwd from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 0 0 (2) 0 0 (+) 103 8750905
+[2026/12/03-19:34:06] [x] xmt from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 103 8750905 (2) 0 0 (+) 103 8750905
+[2026/12/03-19:34:06] [x] rcv from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 0 0 (2) 0 0 (+) 0 0
+[2026/12/03-19:34:06] [x] dlv from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 0 0 (2) 0 0 (+) 0 0
+[2026/12/03-19:34:06] [x] rfw from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 0 0 (2) 0 0 (+) 0 0
+[2026/12/03-19:34:06] [x] exp from 1970/01/01-00:00:00 to 2026/12/03-19:34:06: (0) 0 0 (1) 0 0 (2) 0 0 (+) 0 0
+"""
+
+    def test_parses_latest_block(self):
+        from backend.services.docker_manager import parse_bpstats_block
+        stats = parse_bpstats_block(self.FIXTURE.splitlines())
+        self.assertEqual(stats, {"src": 103, "fwd": 103, "xmt": 103, "rcv": 0,
+                                 "dlv": 0, "rfw": 0, "exp": 0})
+
+    def test_no_block_is_none_not_zero(self):
+        from backend.services.docker_manager import parse_bpstats_block
+        self.assertIsNone(parse_bpstats_block(["[i] ipnfw is running."]))
+
+
 class TestSubnetPool(unittest.TestCase):
     def test_from_live_seeds_past_max(self):
         p = SubnetPool(50)
