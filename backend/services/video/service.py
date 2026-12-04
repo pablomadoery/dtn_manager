@@ -34,6 +34,7 @@ from backend import settings
 from backend.errors import (
     BackendTimeout,
     CapacityError,
+    ConflictError,
     NotFoundError,
     ValidationError,
 )
@@ -142,6 +143,8 @@ class VideoStream:
     receiver_final: bool = False
     receiver_stop_issued: bool = False
     stop_requested: bool = False
+    stop_delivered: bool = False      # the sender agent acknowledged the stop
+    starting: bool = True             # create() is still spawning the agents
     sent: dict = field(default_factory=dict)          # seq -> tx event
     dropped: set = field(default_factory=set)
     send_failures: int = 0
@@ -254,16 +257,44 @@ class VideoStreamService:
             with self._lock:
                 self.streams.pop(sid, None)
             raise
+        finally:
+            with stream.lock:
+                stream.starting = False
+                stop_now = stream.stop_requested and not stream.stop_delivered
+        if stop_now:
+            # Stop was pressed while the agents were starting: the sender did
+            # not exist yet, so deliver the stop now.
+            self._send_stop(stream)
         return stream
 
     def _allocate_id(self) -> int:
+        """Never reuse an id, not even across backend restarts after a delete:
+        segment URLs (/api/streams/<id>/segments/<n>.ts) are cacheable, so a
+        reused id could show a deleted stream's video. The counter is kept in
+        the media directory."""
         cached = []
         if self.cache_root.is_dir():
             cached = [int(p.name) for p in self.cache_root.iterdir() if p.name.isdigit()]
-        sid = max([self._next_id, *(i + 1 for i in cached),
+        sid = max([self._next_id, self._stored_next_id(), *(i + 1 for i in cached),
                    *(i + 1 for i in self.streams)])
         self._next_id = sid + 1
+        self._store_next_id()
         return sid
+
+    def _stored_next_id(self) -> int:
+        try:
+            return int((self.cache_root / ".next_id").read_text().strip())
+        except (OSError, ValueError):
+            return 1
+
+    def _store_next_id(self) -> None:
+        try:
+            self.cache_root.mkdir(parents=True, exist_ok=True)
+            tmp = self.cache_root / ".next_id.tmp"
+            tmp.write_text(str(self._next_id))
+            tmp.replace(self.cache_root / ".next_id")
+        except OSError:
+            pass
 
     def _ensure_agent(self, io) -> None:
         if getattr(io, "agent_preinstalled", False):
@@ -349,8 +380,9 @@ class VideoStreamService:
             "--ion-log", src_io.ion_log, "--manifest", manifest,
             "--token", stream.token))
         self._wait_status(src_io, src_dir, "send", {"streaming", "finished", "stopped"})
-        stream.status = "streaming"
-        stream.started = self._clock()
+        with stream.lock:
+            stream.status = "stopping" if stream.stop_requested else "streaming"
+            stream.started = self._clock()
 
     def _wait_status(self, io, directory: str, role: str, wanted: set,
                      timeout: float = 15) -> None:
@@ -380,38 +412,54 @@ class VideoStreamService:
         with stream.lock:
             if stream.sender_final:
                 # Already draining: "stop" means stop waiting for stragglers.
-                if not stream.receiver_final and not stream.receiver_stop_issued:
-                    stream.stop_requested = True
-                    stream.receiver_stop_issued = True
-                    finish_now = True
-                else:
+                if stream.receiver_final or stream.receiver_stop_issued:
                     return stream
-            elif stream.stop_requested:
-                return stream
+                stream.stop_requested = True
+                stream.receiver_stop_issued = True
+                finish_now = True
             else:
                 finish_now = False
+                stream.stop_requested = True
+                if stream.status in ACTIVE:
+                    stream.status = "stopping"
+                if stream.starting or stream.stop_delivered:
+                    return stream     # create() delivers it once the sender exists
         if finish_now:
-            try:
-                io = self.provider.node_io(stream.config.dst)
-                io.run(io.agent_argv("stop", "--dir", io.stream_dir(stream.id),
-                                     "--role", "recv"), timeout=40)
-            except Exception as e:
-                stream.warnings.append(f"stopping the receiver failed: {e}")
+            if not self._agent_stop(stream, stream.config.dst, "recv"):
+                with stream.lock:
+                    stream.receiver_stop_issued = False   # let a later stop retry
             return stream
-        with stream.lock:
-            stream.stop_requested = True
-            if stream.status in ACTIVE:
-                stream.status = "stopping"
-        try:
-            io = self.provider.node_io(stream.config.src)
-            io.run(io.agent_argv("stop", "--dir", io.stream_dir(stream.id),
-                                 "--role", "send"), timeout=40)
-        except Exception as e:
-            stream.warnings.append(f"stopping the sender failed: {e}")
+        self._send_stop(stream)
         return stream
+
+    def _send_stop(self, stream: VideoStream) -> None:
+        if self._agent_stop(stream, stream.config.src, "send"):
+            with stream.lock:
+                stream.stop_delivered = True
+
+    def _agent_stop(self, stream: VideoStream, node: int, role: str) -> bool:
+        """Ask an agent to stop. False (with a warning) if it was not reached,
+        so the caller can let a later stop() try again."""
+        try:
+            io = self.provider.node_io(node)
+            res = io.run(io.agent_argv("stop", "--dir", io.stream_dir(stream.id),
+                                       "--role", role), timeout=40)
+            if res.returncode == 0:
+                return True
+            detail = (res.stderr or res.stdout or "").strip()[-200:] or f"exit {res.returncode}"
+        except Exception as e:
+            detail = str(e)
+        with stream.lock:
+            msg = f"stopping the {'sender' if role == 'send' else 'receiver'} failed " \
+                  f"(press Stop again to retry): {detail}"
+            stream.warnings = (stream.warnings + [msg])[-5:]
+        return False
 
     def delete(self, stream_id: int) -> None:
         stream = self.get(stream_id)
+        with stream.lock:
+            if stream.starting:
+                raise ConflictError(f"Stream {stream_id} is still starting; delete it in a moment")
         with self._sync_lock:
             self._teardown(stream)
             with self._lock:
@@ -449,11 +497,19 @@ class VideoStreamService:
                     d = io.stream_dir(stream.id)
                     io.run(io.agent_argv("stop", "--dir", d, "--role", role,
                                          "--timeout", "8"), timeout=20)
+                    if other == cfg.dst and stream.pending:
+                        # The receiver survives: keep what already arrived.
+                        while stream.pending:
+                            before = len(stream.pending)
+                            self._fetch_segments(stream, io)
+                            if len(stream.pending) == before:
+                                break
                     io.ion_admin("bpadmin", f"d endpoint ipn:{other}.{stream.service}")
                 except Exception:
                     pass
                 with stream.lock:
                     stream.sender_final = stream.receiver_final = True
+                    stream.pending.clear()   # their node is gone: unreachable
                     stream.playout.close()
                     stream.playout.tick(self._clock())
                     if stream.status in ACTIVE:
@@ -508,9 +564,16 @@ class VideoStreamService:
 
         if stream.pending:
             dst_io = dst_io or self.provider.node_io(cfg.dst)
-            self._fetch_segments(stream, dst_io)
+            # Once the receiver is done, catch up on the whole backlog.
+            for _ in range(50 if stream.receiver_final else 1):
+                before = len(stream.pending)
+                self._fetch_segments(stream, dst_io)
+                if not stream.pending or len(stream.pending) == before:
+                    break
 
         with stream.lock:
+            if stream.receiver_final and not stream.pending:
+                stream.playout.close()
             stream.playout.tick(now)
 
         self._maybe_finish_receiver(stream, now)
@@ -535,10 +598,12 @@ class VideoStreamService:
                 stream.send_failures += 1
         state = stream.sender_state
         status = state.get("status")
-        if status == "error" and not stream.error:
-            stream.error = state.get("error") or "sender failed"
+        if status == "stopped":
+            stream.stop_requested = True     # also after re-adoption
         if stream.sender_alive or res.get("more"):
             return
+        if status == "error" and not stream.error:
+            stream.error = state.get("error") or "sender failed"
         if status in ("streaming", "stopping"):
             # Agent died without recording a final state (e.g. node restart).
             stream.error = stream.error or "sender agent exited unexpectedly"
@@ -546,7 +611,13 @@ class VideoStreamService:
             return                      # not started yet
         stream.sender_final = True
         stream.sender_done_at = now
-        stream.playout.finish(int(state.get("produced") or 0))
+        # "produced" is saved periodically: after a kill it can lag behind
+        # what was actually sent or received.
+        known = [int(state.get("produced") or 0)]
+        known += [max(stream.sent) + 1] if stream.sent else []
+        known += [max(stream.playout.received) + 1] if stream.playout.received else []
+        known += [max(e["seq"] for e in stream.pending) + 1] if stream.pending else []
+        stream.playout.finish(max(known))
 
     def _apply_rx(self, stream: VideoStream, res: dict) -> None:
         stream.rx_offset = res.get("offset", stream.rx_offset)
@@ -563,10 +634,10 @@ class VideoStreamService:
             elif kind == "foreign":
                 stream.foreign += 1
         status = stream.receiver_state.get("status")
-        if status == "error" and not stream.error:
-            stream.error = stream.receiver_state.get("error") or "receiver failed"
         if stream.receiver_alive or res.get("more"):
             return
+        if status == "error" and not stream.error:
+            stream.error = stream.receiver_state.get("error") or "receiver failed"
         if status == "receiving":
             msg = "receiver agent exited unexpectedly"
             if msg not in stream.warnings:
@@ -574,7 +645,8 @@ class VideoStreamService:
         elif status not in ("stopped", "error"):
             return                      # not started yet
         stream.receiver_final = True
-        stream.playout.close()
+        # playout.close() waits until every received segment was fetched
+        # (_sync): closing now would skip the ones still waiting.
 
     def _fetch_segments(self, stream: VideoStream, io) -> None:
         cache = self.cache_root / str(stream.id)
@@ -670,14 +742,17 @@ class VideoStreamService:
     def reconcile(self) -> int:
         """Re-adopt streams whose agents/manifests live on the nodes."""
         found: dict[int, dict] = {}
+        listed_all = True
         for node in self.provider.node_ids():
             try:
                 io = self.provider.node_io(node)
                 res = io.run(io.agent_argv("list", "--root", io.video_root))
                 if res.returncode != 0:
+                    listed_all = False
                     continue
                 manifests = json.loads(res.stdout or "[]")
             except Exception:
+                listed_all = False
                 continue
             for m in manifests:
                 sid, role = m.get("stream"), m.get("role")
@@ -698,22 +773,46 @@ class VideoStreamService:
                                      created=manifest.get("created") or self._clock(),
                                      path=manifest.get("path") or [cfg.src, cfg.dst],
                                      status="streaming", started=manifest.get("created"))
+                stream.starting = False
                 if "send" not in sides or "recv" not in sides:
                     stream.sender_final = "send" not in sides
                     stream.receiver_final = "recv" not in sides
                     stream.error = "peer node of this stream is gone"
+                    if stream.receiver_final:
+                        self._restore_from_cache(stream)
                 self.streams[sid] = stream
                 self._next_id = max(self._next_id, sid + 1)
                 adopted += 1
             # Host caches of streams that no longer exist on any node are
             # unreachable through the API: reclaim the disk space. Keep the id
             # counter above them so a cached id is never silently reused.
+            # Only when every node answered: a node that failed to list (or is
+            # not running right now) may still own the stream.
             if self.cache_root.is_dir():
                 for d in self.cache_root.iterdir():
                     if d.name.isdigit() and int(d.name) not in self.streams:
                         self._next_id = max(self._next_id, int(d.name) + 1)
-                        shutil.rmtree(d, ignore_errors=True)
+                        if listed_all:
+                            shutil.rmtree(d, ignore_errors=True)
+            self._next_id = max(self._next_id, self._stored_next_id())
+            self._store_next_id()
         return adopted
+
+    def _restore_from_cache(self, stream: VideoStream) -> None:
+        """The receiver's node is gone: rebuild the recording from the host
+        cache so its segments stay playable."""
+        cache = self.cache_root / str(stream.id)
+        seqs = sorted(int(p.stem) for p in cache.glob("*.ts") if p.stem.isdigit()) \
+            if cache.is_dir() else []
+        for seq in seqs:
+            f = cache / f"{seq}.ts"
+            stream.playout.add(SegmentInfo(seq=seq, duration=float(stream.config.segment_seconds),
+                                           received=f.stat().st_mtime, size=f.stat().st_size))
+            stream.bytes_received += f.stat().st_size
+        stream.playout.close()
+        if seqs:
+            stream.playout.finish(seqs[-1] + 1)
+        stream.playout.tick(self._clock())
 
     # ── Media access ──────────────────────────────────────────────
 

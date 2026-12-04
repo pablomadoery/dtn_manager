@@ -61,6 +61,8 @@ class LivePlayout:
             self.duplicates += 1
             return False
         self.received[info.seq] = info
+        if self.expected_total is not None and info.seq >= self.expected_total:
+            self.expected_total = info.seq + 1   # the sender's count was stale
         if info.seq < self.next_seq and info.seq in self.skipped:
             self.late.add(info.seq)
         return True

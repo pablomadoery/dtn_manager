@@ -3,7 +3,7 @@
 import asyncio
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -49,10 +49,30 @@ def list_uploads(video: VideoStreamService = Depends(get_video)):
     return video.uploads.list()
 
 
+MULTIPART_OVERHEAD = 1 << 20
+
+
 @router.post("/uploads")
-async def upload_video(file: UploadFile = File(...),
-                       video: VideoStreamService = Depends(get_video)):
-    return await video.uploads.save(file)
+async def upload_video(request: Request, video: VideoStreamService = Depends(get_video)):
+    """Upload a source video (multipart field ``file``).
+
+    The size cap is checked on Content-Length BEFORE the body is parsed:
+    Starlette spools the whole multipart file to a temporary file first, so a
+    check while copying it would only fire after the disk had filled."""
+    length = request.headers.get("content-length", "")
+    if not length.isdigit():
+        raise HTTPException(status_code=411, detail="Content-Length required")
+    if int(length) > video.uploads.max_bytes + MULTIPART_OVERHEAD:
+        raise HTTPException(status_code=413, detail=(
+            f"Video exceeds the upload limit of {video.uploads.max_bytes // (1024 * 1024)} MB"))
+    form = await request.form(max_files=1, max_fields=4)
+    try:
+        file = form.get("file")
+        if file is None or isinstance(file, str):
+            raise HTTPException(status_code=422, detail="multipart field 'file' is required")
+        return await video.uploads.save(file)
+    finally:
+        await form.close()
 
 
 @router.delete("/uploads/{upload_id}")

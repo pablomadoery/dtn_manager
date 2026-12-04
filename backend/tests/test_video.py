@@ -280,3 +280,236 @@ class TestUploads(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── Service robustness (regressions found by an independent review) ─────────
+
+from backend.errors import ConflictError  # noqa: E402
+from backend.tests.video_fakes import make, send_seg  # noqa: E402
+
+
+def _sender(prov, stream):
+    io = prov.node_io(stream.config.src)
+    return io.side(io.stream_dir(stream.id), "send")
+
+
+def _receiver(prov, stream):
+    io = prov.node_io(stream.config.dst)
+    return io.side(io.stream_dir(stream.id), "recv")
+
+
+class TestServiceRobustness(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_backlog_fetched_after_receiver_stops_is_published(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        for i in range(50):                     # an outage: nothing delivered
+            send_seg(prov, svc, s, i, clock.t, deliver=False)
+            clock.t += 2
+            svc.sync_all()
+        snd = _sender(prov, s)
+        snd.alive, snd.state["status"] = False, "finished"
+        clock.t += 1
+        svc.sync_all()
+        d, rcv = prov.node_io(2).stream_dir(s.id), _receiver(prov, s)
+        for i in range(50):                     # then all at once
+            prov.node_io(2).files[f"{d}/rx/seg_{i:06d}.ts"] = b"0123456789"
+            rcv.emit(ev="rx", seq=i, sent=1000 + 2 * i, dur=2.0, len=10, received=clock.t)
+        for _ in range(4):
+            clock.t += 1
+            svc.sync_all()
+        self.assertEqual(len(s.playout.published), 50)
+        self.assertFalse(s.playout.skipped)
+        self.assertEqual(s.status, "finished")
+
+    def test_readopted_finished_stream_publishes_everything(self):
+        svc, prov, clock = make(self.tmp.name)
+        io1, io2 = prov.node_io(1), prov.node_io(2)
+        sid = 7
+        man = {"stream": sid, "token": "t", "created": 900, "path": [1, 2], "config": {"src": 1, "dst": 2}}
+        prov.manifests = {1: [dict(man, role="send")], 2: [dict(man, role="recv")]}
+        snd, rcv = io1.side(io1.stream_dir(sid), "send"), io2.side(io2.stream_dir(sid), "recv")
+        for i in range(100):
+            snd.emit(ev="sent", seq=i, sent=900 + 2 * i, dur=2.0, len=10)
+            rcv.emit(ev="rx", seq=i, sent=900 + 2 * i, dur=2.0, len=10, received=900.1 + 2 * i)
+            io2.files[f"{io2.stream_dir(sid)}/rx/seg_{i:06d}.ts"] = b"0123456789"
+        snd.state, rcv.state = {"status": "finished", "produced": 100}, {"status": "stopped"}
+        self.assertEqual(svc.reconcile(), 1)
+        for _ in range(6):
+            clock.t += 1
+            svc.sync_all()
+        self.assertEqual(len(svc.get(sid).playout.published), 100)
+
+    def test_readopted_stopped_stream_reports_stopped(self):
+        svc, prov, clock = make(self.tmp.name)
+        io1 = prov.node_io(1)
+        man = {"stream": 3, "token": "t", "created": 900, "path": [1, 2], "config": {"src": 1, "dst": 2}}
+        prov.manifests = {1: [dict(man, role="send")], 2: [dict(man, role="recv")]}
+        io1.side(io1.stream_dir(3), "send").state = {"status": "stopped", "produced": 0}
+        _ = prov.node_io(2).side(prov.node_io(2).stream_dir(3), "recv")
+        prov.node_io(2).side(prov.node_io(2).stream_dir(3), "recv").state = {"status": "stopped"}
+        svc.reconcile()
+        for _ in range(3):
+            clock.t += 1
+            svc.sync_all()
+        self.assertEqual(svc.get(3).status, "stopped")
+
+    def test_stop_during_create_reaches_the_sender(self):
+        import threading
+        svc, prov, clock = make(self.tmp.name)
+        gate, in_spawn = threading.Event(), threading.Event()
+
+        def hook(node, argv):
+            if argv[2] == "send":
+                in_spawn.set()
+                gate.wait()
+        prov.spawn_hook = hook
+        t = threading.Thread(target=svc.create, args=(StreamConfig(src=1, dst=2),))
+        t.start()
+        self.assertTrue(in_spawn.wait(10))
+        svc.stop(1)
+        with self.assertRaises(ConflictError):
+            svc.delete(1)
+        gate.set()
+        t.join(10)
+        s = svc.get(1)
+        self.assertFalse(_sender(prov, s).alive)
+        for _ in range(3):
+            clock.t += 1
+            svc.sync_all()
+        self.assertEqual(s.status, "stopped")
+
+    def test_failed_stop_can_be_retried(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        prov.fail_nodes[1] = True
+        svc.stop(s.id)
+        self.assertTrue(_sender(prov, s).alive)
+        self.assertTrue(any("Stop again" in w for w in s.warnings))
+        prov.fail_nodes[1] = False
+        svc.stop(s.id)
+        self.assertFalse(_sender(prov, s).alive)
+
+    def test_transient_receiver_error_is_not_final(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        rcv = _receiver(prov, s)
+        rcv.state = {"status": "error", "error": "bprecvfile exited immediately"}
+        clock.t += 1
+        svc.sync_all()
+        rcv.state = {"status": "receiving"}
+        for _ in range(3):
+            clock.t += 1
+            svc.sync_all()
+        self.assertIsNone(s.error)
+        self.assertNotEqual(s.status, "error")
+        rcv.alive, rcv.state = False, {"status": "error", "error": "gone"}
+        clock.t += 1
+        svc.sync_all()
+        self.assertEqual(s.status, "error")
+
+    def test_agent_does_not_report_error_for_a_failed_restart(self):
+        rx = agent.Receiver.__new__(agent.Receiver) if hasattr(agent, "Receiver") else None
+        if rx is None:
+            self.skipTest("agent receiver class not found")
+        rx.state = {"status": "receiving"}
+        rx.note_restart_error("bprecvfile exited immediately")
+        self.assertEqual(rx.state["status"], "receiving")
+        self.assertIn("restart_error", rx.state)
+
+    def test_destination_deleted_with_unfetched_segments(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        for i in range(30):
+            send_seg(prov, svc, s, i, clock.t)
+        clock.t += 1
+        svc.sync_all()
+        svc.on_node_deleted(2)
+        prov.nodes.discard(2)
+        for _ in range(5):
+            clock.t += 1
+            svc.sync_all()
+        self.assertFalse(s.pending)
+        self.assertEqual(s.status, "error")
+
+    def test_source_deleted_keeps_segments_that_arrived(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        for i in range(30):
+            send_seg(prov, svc, s, i, clock.t)
+        clock.t += 1
+        svc.sync_all()                       # 20 of 30 fetched
+        svc.on_node_deleted(1)
+        prov.nodes.discard(1)
+        self.assertEqual(len(s.playout.received), 30)
+
+    def test_stale_produced_count_does_not_hide_sent_segments(self):
+        svc, prov, clock = make(self.tmp.name)
+        s = svc.create(StreamConfig(src=1, dst=2))
+        for i in range(5):
+            send_seg(prov, svc, s, i, clock.t)
+        snd = _sender(prov, s)
+        snd.state.update(produced=3, status="streaming")
+        snd.alive = False                     # kill -9 before the next state write
+        for _ in range(3):
+            clock.t += 1
+            svc.sync_all()
+        self.assertEqual([p.seq for p in s.playout.published], [0, 1, 2, 3, 4])
+
+    def test_reconcile_keeps_caches_when_a_node_could_not_be_listed(self):
+        svc, prov, clock = make(self.tmp.name)
+        cache = svc.cache_root / "3"
+        cache.mkdir(parents=True)
+        (cache / "0.ts").write_bytes(b"recording")
+        prov.fail_nodes = {1: True, 2: True}
+        svc.reconcile()
+        self.assertTrue(cache.exists())
+        prov.fail_nodes = {}
+        svc.reconcile()                       # every node answered: reclaim it
+        self.assertFalse(cache.exists())
+
+    def test_stream_ids_are_not_reused_after_delete_and_restart(self):
+        svc, prov, clock = make(self.tmp.name)
+        first = svc.create(StreamConfig(src=1, dst=2)).id
+        svc.delete(first)
+        svc2, prov2, _ = make(self.tmp.name)
+        svc2.reconcile()
+        self.assertNotEqual(svc2.create(StreamConfig(src=1, dst=2)).id, first)
+
+    def test_adopted_stream_without_receiver_node_serves_cached_recording(self):
+        svc, prov, clock = make(self.tmp.name)
+        cache = svc.cache_root / "5"
+        cache.mkdir(parents=True)
+        for i in range(3):
+            (cache / f"{i}.ts").write_bytes(b"x" * 10)
+        man = {"stream": 5, "token": "t", "created": 900, "path": [1, 2], "config": {"src": 1, "dst": 2}}
+        prov.manifests = {1: [dict(man, role="send")]}
+        svc.reconcile()
+        self.assertEqual(len(svc.recording_files(5)), 3)
+        self.assertTrue(svc.segment_file(5, 2).exists())
+
+
+class TestUploadRoute(unittest.TestCase):
+    def test_size_cap_checked_before_the_body_is_read(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from backend.api.streams import router
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = FastAPI()
+            app.include_router(router)
+
+            class _Video:
+                uploads = UploadStore(Path(tmp), max_bytes=1024)
+            app.state.video = _Video()
+            client = TestClient(app)
+            ok = client.post("/api/streams/uploads", files={"file": ("a.mp4", b"x" * 100)})
+            self.assertEqual(ok.status_code, 200, ok.text)
+            big = client.post("/api/streams/uploads", files={"file": ("b.mp4", b"x" * (3 << 20))})
+            self.assertEqual(big.status_code, 413)
+            missing = client.post("/api/streams/uploads", files={"other": ("c.mp4", b"x")})
+            self.assertEqual(missing.status_code, 422)

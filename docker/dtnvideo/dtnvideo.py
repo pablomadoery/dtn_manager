@@ -740,7 +740,11 @@ class Receiver(Agent):
             except OSError:
                 pass
 
-    def start_bprecvfile(self) -> bool:
+    def start_bprecvfile(self, restart: bool = False) -> bool:
+        """Start bprecvfile. A failed first start is fatal; a failed restart
+        is only recorded (``restart_error``) and retried later, so pollers
+        never see a transient ``error`` status on a receiver that lives on."""
+        report = self.note_restart_error if restart else self.fail
         self.clean_inbox()
         log_off = file_size(self.ion_log)
         log = open(self.dir / "bprecvfile.log", "ab")
@@ -756,18 +760,22 @@ class Receiver(Agent):
             if b"Can't open own endpoint" in appended or \
                     b"Can't attach to BP" in appended:
                 self.proc.wait(5)
-                self.fail(f"bprecvfile could not open {self.eid()}: "
-                          f"{appended.decode('utf-8', 'replace')[-300:]}")
+                report(f"bprecvfile could not open {self.eid()}: "
+                       f"{appended.decode('utf-8', 'replace')[-300:]}")
                 return False
             if self.proc.poll() is not None:
                 break
             time.sleep(0.1)
         if self.proc.poll() is not None:
-            self.fail(f"bprecvfile exited immediately (rc {self.proc.returncode}): "
-                      f"{tail_text(self.dir / 'bprecvfile.log', 400)}")
+            report(f"bprecvfile exited immediately (rc {self.proc.returncode}): "
+                   f"{tail_text(self.dir / 'bprecvfile.log', 400)}")
             return False
         self.state["bprecvfile_running"] = True
+        self.state.pop("restart_error", None)
         return True
+
+    def note_restart_error(self, message: str):
+        self.state["restart_error"] = message[:1000]
 
     def stop_bprecvfile(self):
         if self.proc is None or self.proc.poll() is not None:
@@ -792,9 +800,7 @@ class Receiver(Agent):
                     self.restarts += 1
                     self.state["restarts"] = self.restarts
                     self.next_restart = now() + min(2 ** self.restarts, 30)
-                    if not self.start_bprecvfile():
-                        self.state["status"] = "receiving"  # keep retrying
-                        self.state["error"] = None
+                    self.start_bprecvfile(restart=True)  # failure: retried later
             self.write_state()
             time.sleep(POLL_INTERVAL)
         self.stop_bprecvfile()

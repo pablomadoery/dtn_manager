@@ -19,6 +19,12 @@ containers `ionmgr_n{id}`, networks `ionmgr_link_{a}_{b}`.
   `backend/api/streams.py`, in-node agent `docker/dtnvideo/dtnvideo.py`.
   Segmented H.264 (one segment = one bundle via `bpsendfile`/`bprecvfile`),
   manager-side playout buffer → HLS (live + replay), stream adoption on restart.
+- **Video review fixes: done** — receiver close waits for fetched segments,
+  stop retries / stop during create, transient agent errors not final, stale
+  `produced`, node deletion with pending fetches, reconcile keeps caches unless
+  every node listed, persistent id counter (`media/streams/.next_id`), upload
+  cap on Content-Length. Tests: `TestServiceRobustness` (fakes in
+  `backend/tests/video_fakes.py`).
 
 ## Verified ION facts (ION 4.1.3 / 4.2.0 source + real runs) — don't re-guess
 
