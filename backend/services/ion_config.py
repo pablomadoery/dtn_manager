@@ -72,10 +72,15 @@ def resolve_cl(convergence_layer: str | None) -> _CL:
 
 
 def generate_ionconfig(heap_words: int = 250000, sdr_wm_size: int = 5000000) -> str:
-    """Generate node.ionconfig content."""
+    """Generate node.ionconfig content.
+
+    Only keywords accepted by every supported ION release are emitted.
+    ``sdrWmKey`` in particular is unknown to ION 4.1.x, and ionadmin rejects
+    the WHOLE file on an unknown keyword (the node then never starts); its
+    default is already "no key", so it is simply omitted.
+    """
     return (
         f"sdrWmSize       {sdr_wm_size}\n"
-        f"sdrWmKey        -1\n"
         f"configFlags     1\n"
         f"heapWords       {heap_words}\n"
         f"heapKey         -1\n"

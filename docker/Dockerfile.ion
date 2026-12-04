@@ -7,8 +7,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 #   docker build --build-arg ION_REF=<tag-or-commit> ...
 # Pinning a specific ref makes the image reproducible and removes the
 # "clone git HEAD" supply-chain risk. Verify the ref against upstream before
-# bumping it.
-ARG ION_REF=ion-open-source-4.1.3
+# bumping it: the generated node configs and the video agent were tested
+# against this release (ION 4.1.x rejects the 'sdrWmKey' ionconfig keyword).
+ARG ION_REF=ion-open-source-4.2.0
 
 # Install build dependencies and runtime tools.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -28,8 +29,19 @@ RUN git clone https://github.com/nasa-jpl/ION-DTN.git /opt/ion && \
     ldconfig && \
     rm -rf /opt/ion
 
-# Record the provenance of this image for staleness detection.
-LABEL ion.ref="${ION_REF}"
+# Video streaming between nodes (see docker/dtnvideo/dtnvideo.py): ffmpeg
+# encodes/segments video, python3 runs the agent, the font is for the
+# burned-in timestamp overlay. Kept in its own layer AFTER the ION build so
+# adding it reuses a cached ION build.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg python3 fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+COPY dtnvideo/dtnvideo.py /opt/dtnvideo/dtnvideo.py
+
+# Record the provenance of this image for staleness detection. start.sh
+# rebuilds automatically when ionmgr.image_version differs from what it needs.
+LABEL ion.ref="${ION_REF}" \
+      ionmgr.image_version="2"
 
 # Default working directory for ION runtime files (ion.log, SDR, etc.)
 WORKDIR /ion-runtime

@@ -121,6 +121,19 @@ on the deterministic network name. (Two stale June-9 networks were manually remo
   restart → confirm reconcile adopts/cleans and link-create still works (original 409 gone).
 
 ## Status
-All 17 fixes implemented on branch `claude/todo-md-tasks-b84eb5`. Static verification complete;
-runtime reproduction needs a host with Docker. Daemon-free unit tests live in
+All 17 fixes implemented and merged to `main`. Daemon-free unit tests live in
 `backend/tests/test_hardening.py`.
+
+### Post-merge corrections (found later by testing against real ION builds)
+Two fixes were wrong because they were never run against real ION. Both were
+caught by building ION 4.1.3 and 4.2.0 from source and running real nodes:
+
+- **#16 pin broke node startup.** `ION_REF=ion-open-source-4.1.3` rejects the
+  `sdrWmKey` keyword that `generate_ionconfig()` emitted, and ionadmin then
+  ignores the whole file (no node would start). Fixed: the keyword is no longer
+  emitted (its default is identical) and the pin is now `ion-open-source-4.2.0`.
+- **#14 bpstats never parsed.** The block marker "Total bundles" does not exist
+  in ION's output, so every node reported zero bundle stats; the parser also
+  read the oldest block in the tail. Fixed: blocks are detected by
+  `[x] src from` and the latest block is parsed (`parse_bpstats_block`, with a
+  verbatim ION 4.2.0 fixture test).

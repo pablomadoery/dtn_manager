@@ -5,8 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>DTN-Manager</title>
     <meta name="description" content="Interactive DTN topology management with Docker-backed ION nodes">
-    <link rel="stylesheet" href="/static/css/style.css?v=2">
+    <link rel="stylesheet" href="/static/css/style.css?v=3">
     <script src="https://unpkg.com/cytoscape@3.30.4/dist/cytoscape.min.js"></script>
+    <script src="https://unpkg.com/hls.js@1.6.2/dist/hls.min.js"></script>
 </head>
 <body>
 
@@ -95,6 +96,73 @@
                     </div>
                     <button id="btn-send" class="btn btn-accent" style="width:100%;margin-top:6px">▶ Send Bundles</button>
                 </div>
+                <div class="panel" id="video-panel">
+                    <h2>Video Streaming</h2>
+                    <div class="input-row">
+                        <label class="input-label">Source</label>
+                        <select id="video-src" class="input-full">
+                            <option value="">— select —</option>
+                        </select>
+                    </div>
+                    <div class="input-row">
+                        <label class="input-label">Destination</label>
+                        <select id="video-dst" class="input-full">
+                            <option value="">— select —</option>
+                        </select>
+                    </div>
+                    <div class="input-row">
+                        <label class="input-label">Video</label>
+                        <select id="video-source" class="input-full">
+                            <optgroup label="Test patterns">
+                                <option value="pattern:testsrc2" selected>Moving test pattern</option>
+                                <option value="pattern:smptehdbars">SMPTE colour bars</option>
+                                <option value="pattern:mandelbrot">Mandelbrot zoom</option>
+                                <option value="pattern:life">Game of Life</option>
+                            </optgroup>
+                            <optgroup label="Your videos" id="video-uploads-group"></optgroup>
+                            <option value="upload">⤒ Upload a video file…</option>
+                        </select>
+                    </div>
+                    <input type="file" id="video-file-input" accept="video/*,.mp4,.m4v,.mov,.mkv,.webm,.avi,.ts,.mpg,.mpeg" style="display:none">
+                    <div class="input-row">
+                        <label class="input-label">Quality</label>
+                        <select id="video-quality" class="input-full">
+                            <option value="low">Low · 320×180 · 10 fps · 150 kbit/s</option>
+                            <option value="medium" selected>Medium · 640×360 · 15 fps · 400 kbit/s</option>
+                            <option value="high">High · 1280×720 · 25 fps · 1500 kbit/s</option>
+                        </select>
+                    </div>
+                    <div class="input-row">
+                        <label class="input-label" title="0 = until stopped">Duration (s)</label>
+                        <input type="number" id="video-duration" class="input-full" value="120" min="0" max="3600">
+                    </div>
+                    <details class="video-advanced">
+                        <summary>Advanced (DTN)</summary>
+                        <div class="input-row">
+                            <label class="input-label" title="Each segment travels as one bundle">Segment (s)</label>
+                            <input type="number" id="video-segment" class="input-full" value="2" min="0.5" max="10" step="0.5">
+                        </div>
+                        <div class="input-row">
+                            <label class="input-label" title="Bundle lifetime: bundles still queued in ION after this are discarded">TTL (s)</label>
+                            <input type="number" id="video-ttl" class="input-full" value="600" min="5" max="86400">
+                        </div>
+                        <div class="input-row">
+                            <label class="input-label">Priority</label>
+                            <select id="video-priority" class="input-full">
+                                <option value="0">Bulk</option>
+                                <option value="1" selected>Standard</option>
+                                <option value="2">Expedited</option>
+                            </select>
+                        </div>
+                        <div class="input-row">
+                            <label class="input-label" title="How long live playback waits for a missing segment before skipping it (blank = 3 segments)">Playout delay (s)</label>
+                            <input type="number" id="video-playout" class="input-full" placeholder="auto" min="0" max="600" step="0.5">
+                        </div>
+                        <label class="checkbox-row"><input type="checkbox" id="video-audio"> Include audio (test tone)</label>
+                        <label class="checkbox-row"><input type="checkbox" id="video-autoroute" checked> Set exit routes for multi-hop paths</label>
+                    </details>
+                    <button id="btn-video-start" class="btn btn-accent" style="width:100%;margin-top:8px">▶ Start Stream</button>
+                </div>
                 <div class="panel">
                     <h2>Scenario</h2>
                     <div class="toolbar-grid">
@@ -136,6 +204,21 @@
                         <button id="btn-cancel-mode" class="btn btn-sm">✕ Cancel</button>
                     </div>
                     <div id="node-stats-layer" class="node-stats-layer"></div>
+                    <div id="video-player" class="video-player hidden" role="dialog" aria-label="Video stream player">
+                        <div class="vp-header" id="vp-drag">
+                            <span id="vp-title" class="vp-title">Stream</span>
+                            <div class="vp-tabs">
+                                <button class="vp-tab active" data-mode="live" title="Live view through the playout buffer">Live</button>
+                                <button class="vp-tab" data-mode="replay" title="Everything received so far, including segments that arrived too late for live">Replay</button>
+                            </div>
+                            <button id="vp-close" class="vp-close" title="Close">✕</button>
+                        </div>
+                        <div class="vp-body">
+                            <video id="vp-video" muted playsinline controls></video>
+                            <div id="vp-overlay" class="vp-overlay">Waiting for the first segment…</div>
+                        </div>
+                        <div class="vp-stats" id="vp-stats"></div>
+                    </div>
                 </div>
 
                 <!-- Resize handle: graph ↔ terminals -->
@@ -161,6 +244,10 @@
                         <p class="placeholder-text">Click a node or link to inspect</p>
                     </div>
                 </div>
+                <div class="panel" id="streams-panel">
+                    <h2>Streams</h2>
+                    <div id="stream-list"><p class="placeholder-text">No video streams</p></div>
+                </div>
                 <div class="panel" id="node-list-panel">
                     <h2>Node List</h2>
                     <div id="node-list"></div>
@@ -171,6 +258,6 @@
 
     <div id="toast-container"></div>
     <div id="ctx-menu-container"></div>
-    <script src="/static/js/app.js?v=15"></script>
+    <script src="/static/js/app.js?v=16"></script>
 </body>
 </html>

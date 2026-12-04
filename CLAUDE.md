@@ -1,40 +1,62 @@
-# DTN-Manager — project & active task
+# DTN-Manager — project notes
 
 Interactive web app to manage ION-DTN networks backed by Docker containers.
 FastAPI backend (`backend/`) + vanilla-JS/Cytoscape frontend (`frontend/`).
-Run: `./start.sh` (port 8080). Stop: `./stop.sh`. See `README.md` for features/API.
+Run: `./start.sh` (port 8080, binds 127.0.0.1). Stop: `./stop.sh` (preserves the
+topology; `--teardown` wipes it). See `README.md` for features/API.
 
 Resource naming (deterministic, all labeled `ionmgr.managed`):
 containers `ionmgr_n{id}`, networks `ionmgr_link_{a}_{b}`.
 
-## 🔴 ACTIVE TASK — resume here
+## Status
 
-A deep audit (78 agents, **66 verified issues**) produced a 17-fix hardening plan.
-Implementation is **in progress**. To continue:
+- **Hardening (17 audit fixes): done** — see [`todo.md`](todo.md) / [`AUDIT.md`](AUDIT.md).
+  Invariants: Docker is the source of truth (`DockerManager.reconcile()` adopts
+  live resources at startup); all container commands go through the argv-only
+  `DockerManager._exec` chokepoint (no `bash -c` with interpolation); state
+  mutations hold `DockerManager._lock`; errors map centrally in `main.py`.
+- **Video streaming between nodes: done** — `backend/services/video/`,
+  `backend/api/streams.py`, in-node agent `docker/dtnvideo/dtnvideo.py`.
+  Segmented H.264 (one segment = one bundle via `bpsendfile`/`bprecvfile`),
+  manager-side playout buffer → HLS (live + replay), stream adoption on restart.
+- **Video review fixes: done** — receiver close waits for fetched segments,
+  stop retries / stop during create, transient agent errors not final, stale
+  `produced`, node deletion with pending fetches, reconcile keeps caches unless
+  every node listed, persistent id counter (`media/streams/.next_id`), upload
+  cap on Content-Length. Tests: `TestServiceRobustness` (fakes in
+  `backend/tests/video_fakes.py`).
 
-1. Read **[`todo.md`](todo.md)** — status tracker for all 17 fixes, in dependency order,
-   with target `file:line`s and what's done vs. remaining.
-2. Read **[`AUDIT.md`](AUDIT.md)** — full per-fix detail (problem / fix / prevention / risk),
-   root-cause analysis, and every verified finding by subsystem.
+## Verified ION facts (ION 4.1.3 / 4.2.0 source + real runs) — don't re-guess
 
-### Decisions already made (do not re-litigate)
-- **Scope:** implement **all 17** fixes.
-- **Network access:** **localhost only** (bind `127.0.0.1`, opt-in expose via `BIND_HOST`). **No auth token.**
-- **Restart behavior:** **preserve & adopt** — restart re-adopts running topology via `reconcile()`;
-  clean shutdown does NOT wipe; explicit wipe via `start.sh --clean` / `stop.sh --teardown`.
+- Image pins `ION_REF=ion-open-source-4.2.0`. ION 4.1.x rejects the ionconfig
+  keyword `sdrWmKey`, and ionadmin then ignores the WHOLE file (node never
+  starts) — `generate_ionconfig()` must only emit keywords valid on all versions.
+- `bpsendfile` ALWAYS exits 0; success is only the ion.log memo
+  `bpsendfile sent '<path>'`. It sends the file by reference: keep it until the
+  bundle's TTL has passed. CoS token format is `<custody>.<priority>` (e.g. `0.1`).
+- `bprecvfile` writes `testfileN` in its cwd with `O_CREAT` but NO `O_TRUNC`,
+  restarting N at 1 per process; stop it with SIGINT.
+- ion.log lives in the working dir ION was initialized in (`/ion-runtime`).
+- `bpstats` output: blocks of `[x] src|fwd|xmt|rcv|dlv|rfw|exp from ...: ... (+) N bytes`,
+  each block starting with `[x] src from` (there is no "Total bundles" line).
+- ipnadmin `l exit` prints `From A through B, forward via ipn:G.0.`
+- In ION 4.x `tcpclo` is a no-op ("outducts are drained by tcpcli threads"):
+  `bpadmin x outduct` + `s outduct` does NOT resume a TCPCL session. Disrupt
+  links at the network level (netem), as the manager does.
+- Bundles already written to a TCP socket when a link goes dark sit in kernel
+  buffers and are delivered later even past their TTL.
 
-### Done so far
-- `backend/errors.py` — domain exception hierarchy.
-- `backend/settings.py` — env-driven caps/toggles (`IONMGR_MAX_NODES`, `IONMGR_CLEANUP_ON_EXIT`, …).
-- `backend/services/ion_config.py` — rewritten with convergence-layer registry (#11 partial:
-  runtime callsites in `docker_manager.py` still need CL threaded through).
+## Verify after changes
 
-### Next up (dependency spine)
-**#3** hardened argv exec primitive (RCE fix) → **#1** startup `reconcile()` → **#2** idempotent
-get-or-create + transactional rollback → then #8, #12, #11(finish), #14, #13, #7, #4, #9, #15, #5,
-#10, #6, #16, #17 → **VERIFY** (restart, reproduce the link-create 409, confirm reconcile adopts/cleans).
+```bash
+python3 -m py_compile backend/*.py backend/api/*.py backend/services/*.py backend/services/video/*.py docker/dtnvideo/dtnvideo.py
+node --check frontend/js/app.js
+python3 -m unittest backend.tests.test_hardening backend.tests.test_manager_integration backend.tests.test_video
+```
 
-### Verify after changes
-`python3 -m py_compile` the backend; `./start.sh`; `curl localhost:8080/api/topology`; create
-N1/N2/N3 and link N1↔N2 (must succeed); then `kill -9` the server leaving networks behind and
-`./start.sh` again — confirm `reconcile()` adopts/cleans and link-create still works (no 409).
+Then on a Docker host: `./start.sh`; create N1–N2–N3 in a line; start a video
+stream N1→N3 from the UI; disrupt link 1–2 for ~10 s (stream shows *stalled*,
+then catches up with nothing lost); `kill -9` the server and `./start.sh` again —
+nodes, links and the stream are re-adopted.
+
+Use `python3 -m pip` (a bare `pip` may belong to another Python).

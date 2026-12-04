@@ -78,6 +78,9 @@ class DockerManager:
         # Stable per-process identity so a backend restart is detectable client
         # side even if the node-id set happens to repeat.
         self.boot_id = str(os.getpid())
+        # Optional VideoStreamService, attached by main.py; notified when nodes
+        # disappear so streams touching them are torn down consistently.
+        self.video = None
         if reconcile:
             try:
                 self.reconcile()
@@ -346,6 +349,12 @@ class DockerManager:
                 if link.node_a == node_id or link.node_b == node_id
             ]
             node = self.nodes[node_id]
+
+        if self.video is not None:
+            try:
+                self.video.on_node_deleted(node_id)
+            except Exception as e:
+                print(f"[video] cleanup for deleted node {node_id} failed: {e}")
 
         for link_id in connected_links:
             try:
@@ -731,16 +740,10 @@ class DockerManager:
             pass
 
         fresh_lines = self._read_after_new_bpstats(container_name, before)
-        parsed_any = False
-        for line in fresh_lines:
-            m = re.search(
-                r'\[x\]\s+(src|fwd|xmt|rcv|dlv|rfw|exp)\b.*?\(\+\)\s+(\d+)',
-                line,
-            )
-            if m:
-                stats[m.group(1)] = int(m.group(2))
-                parsed_any = True
-        if not parsed_any and before is not None:
+        parsed = parse_bpstats_block(fresh_lines)
+        if parsed:
+            stats.update(parsed)
+        elif before is not None:
             # Triggered but parsed nothing — surface as a soft warning.
             print(f"[bpstats] node {node_id}: no stats classes parsed")
 
@@ -751,9 +754,10 @@ class DockerManager:
         return stats
 
     def _count_bpstats_markers(self, container_name: str) -> int:
+        """Number of bpstats blocks in ion.log (each starts with '[x] src from')."""
         result = self._exec(
             container_name,
-            ["grep", "-c", "Total bundles", "/ion-runtime/ion.log"],
+            ["grep", "-c", "-F", BPSTATS_BLOCK_MARKER, "/ion-runtime/ion.log"],
             ignore_errors=True,
         )
         try:
@@ -763,24 +767,17 @@ class DockerManager:
 
     def _read_after_new_bpstats(self, container_name: str,
                                 before: int, attempts: int = 5) -> list[str]:
-        """Poll ion.log until a new bpstats block appears; return its lines."""
+        """Poll ion.log until a NEW bpstats block appears; return the log tail
+        (parse_bpstats_block picks out the latest block)."""
         for _ in range(attempts):
-            result = self._exec(
-                container_name,
-                ["tail", "-n", "60", "/ion-runtime/ion.log"],
-                ignore_errors=True,
-            )
-            if result.returncode == 0:
-                lines = result.stdout.splitlines()
-                # Find the last bpstats block start ("... Total bundles ...").
-                start = None
-                for i, line in enumerate(lines):
-                    if "Total bundles" in line or "[x]" in line:
-                        start = i
-                        break
-                now = self._count_bpstats_markers(container_name)
-                if now > before and start is not None:
-                    return lines[start:]
+            if self._count_bpstats_markers(container_name) > before:
+                result = self._exec(
+                    container_name,
+                    ["tail", "-n", "60", "/ion-runtime/ion.log"],
+                    ignore_errors=True,
+                )
+                if result.returncode == 0:
+                    return result.stdout.splitlines()
             time.sleep(0.3)
         return []
 
@@ -818,6 +815,12 @@ class DockerManager:
 
     def cleanup_all(self) -> None:
         """Remove all managed containers and networks."""
+        if self.video is not None:
+            try:
+                self.video.drop_all()
+            except Exception as e:
+                print(f"[video] drop_all failed: {e}")
+
         with self._lock:
             link_ids = list(self.links.keys())
             node_ids = list(self.nodes.keys())
@@ -1222,10 +1225,12 @@ class DockerManager:
         return bool(_BENIGN_ION.search(combined))
 
     def _exec(self, container_name: str, argv: list[str], stdin: str | None = None,
-              timeout: int = 15, ignore_errors: bool = False
+              timeout: int = 15, ignore_errors: bool = False, binary: bool = False
               ) -> subprocess.CompletedProcess:
         """The one container-exec primitive. Takes an argv list — never a shell
         string with interpolated values. Optional stdin is piped to the process.
+        With ``binary=True`` stdout/stderr are returned as raw bytes (used to
+        pull video segments out of a node).
         """
         cmd = ["docker", "exec"]
         if stdin is not None:
@@ -1234,15 +1239,70 @@ class DockerManager:
         cmd.extend(argv)
         try:
             result = subprocess.run(
-                cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
+                cmd, input=stdin.encode() if (binary and stdin is not None) else stdin,
+                capture_output=True, text=not binary, timeout=timeout)
         except subprocess.TimeoutExpired as e:
             raise BackendTimeout(
                 f"'{argv[0]}' on {container_name} timed out after {timeout}s") from e
         if result.returncode != 0 and not ignore_errors:
             raise IonExecError(
                 f"'{argv[0]}' on {container_name} exited {result.returncode}",
-                returncode=result.returncode, stderr=result.stderr)
+                returncode=result.returncode,
+                stderr=result.stderr if not binary else
+                result.stderr.decode("utf-8", "replace"))
         return result
+
+    def _exec_detached(self, container_name: str, argv: list[str],
+                       timeout: int = 15) -> None:
+        """Start a long-running process in a container (``docker exec -d``).
+
+        Same argv-only contract as :meth:`_exec`; used for the video agents.
+        """
+        cmd = ["docker", "exec", "-d", container_name, *argv]
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            raise BackendTimeout(
+                f"starting '{argv[0]}' on {container_name} timed out") from e
+        if result.returncode != 0:
+            raise IonExecError(
+                f"could not start '{argv[0]}' on {container_name}",
+                returncode=result.returncode, stderr=result.stderr)
+
+    # ── Topology provider interface (used by the video service) ────
+
+    def node_io(self, node_id: int):
+        """Return a NodeIO bound to this node's container."""
+        from backend.services.video.nodeio import DockerNodeIO
+        with self._lock:
+            if node_id not in self.nodes:
+                raise NotFoundError(f"Node {node_id} does not exist")
+            node = self.nodes[node_id]
+        if node.status != NodeStatus.RUNNING:
+            raise ValidationError(f"Node {node_id} is not running ({node.status.value})")
+        return DockerNodeIO(self, node.container_name)
+
+    def node_ids(self) -> list[int]:
+        with self._lock:
+            return [nid for nid, n in self.nodes.items()
+                    if n.status == NodeStatus.RUNNING]
+
+    def has_node(self, node_id: int) -> bool:
+        with self._lock:
+            return node_id in self.nodes
+
+    def adjacency(self) -> dict[int, set[int]]:
+        with self._lock:
+            adj: dict[int, set[int]] = {nid: set() for nid in self.nodes}
+            for link in self.links.values():
+                adj.setdefault(link.node_a, set()).add(link.node_b)
+                adj.setdefault(link.node_b, set()).add(link.node_a)
+            return adj
+
+    def ensure_routes(self) -> list[str]:
+        """Converge every node's exit routes to shortest paths."""
+        return self.set_all_exits()
 
     def _get_interface(self, container_name: str, ip: str) -> str | None:
         """Find the network interface name for a given IP inside a container."""
@@ -1261,6 +1321,32 @@ class DockerManager:
 
 
 # ── Shared ION admin output parsers ──────────────────────────────
+
+# Every bpstats report in ion.log is a block of seven lines, one per class:
+#   [2026/12/03-19:34:06] [x] src from 1970/01/01-00:00:00 to ...: (0) 0 0 (1) 103 8750905 (2) 0 0 (+) 103 8750905
+# in the order src, fwd, xmt, rcv, dlv, rfw, exp. "(+)" holds the totals.
+BPSTATS_BLOCK_MARKER = "[x] src from"
+_BPSTATS_LINE = re.compile(r'\[x\]\s+(src|fwd|xmt|rcv|dlv|rfw|exp)\s+from\b.*?\(\+\)\s+(\d+)')
+
+
+def parse_bpstats_block(lines: list[str]) -> dict | None:
+    """Parse the LATEST bpstats block in ``lines`` into {class: bundle count}.
+
+    Returns None when no block is present (as opposed to a block of zeros).
+    """
+    start = None
+    for i, line in enumerate(lines):
+        if BPSTATS_BLOCK_MARKER in line:
+            start = i
+    if start is None:
+        return None
+    stats: dict[str, int] = {}
+    for line in lines[start:]:
+        m = _BPSTATS_LINE.search(line)
+        if m and m.group(1) not in stats:
+            stats[m.group(1)] = int(m.group(2))
+    return stats or None
+
 #
 # One parser per admin output shape, reused everywhere so a single fixture
 # test pins the format and a format drift fails loudly in one place.

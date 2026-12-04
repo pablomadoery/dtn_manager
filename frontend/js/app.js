@@ -584,6 +584,30 @@
                     style: { 'line-color': '#d29922', 'line-style': 'dashed', 'opacity': 0.7 }
                 },
                 {
+                    selector: 'edge[status="error"]',
+                    style: { 'line-color': '#f85149', 'line-style': 'dotted', 'opacity': 0.7 }
+                },
+                // Active video streams: endpoints and the path their bundles take.
+                {
+                    selector: 'node.stream-src, node.stream-dst',
+                    style: { 'border-color': '#f778ba', 'border-width': 4 }
+                },
+                {
+                    selector: 'node.stream-dst',
+                    style: { 'border-style': 'double', 'border-width': 6 }
+                },
+                {
+                    selector: 'edge.stream-path',
+                    style: {
+                        'line-color': '#f778ba', 'width': 5, 'opacity': 1,
+                        'line-style': 'dashed', 'line-dash-pattern': [12, 6],
+                    }
+                },
+                {
+                    selector: 'edge.stream-path.stream-stalled',
+                    style: { 'line-color': '#d29922' }
+                },
+                {
                     selector: 'edge:selected',
                     style: { 'width': 5, 'opacity': 1 }
                 },
@@ -1134,7 +1158,10 @@
 
         updateSelect('traffic-from', topology.nodes);
         updateSelect('traffic-to', topology.nodes);
+        updateSelect('video-src', topology.nodes);
+        updateSelect('video-dst', topology.nodes);
         updateNodeList();
+        updateStreamHighlights();
     }
 
     function updateSelect(id, nodes) {
@@ -1299,6 +1326,421 @@
     // ═══════════════════════════════════════════════════════════
     //  ACTIONS
     // ═══════════════════════════════════════════════════════════
+
+    // ═══════════════════════════════════════════════════════════
+    //  VIDEO STREAMING
+    //  Segmented H.264 video carried in bundles between two nodes; the
+    //  backend turns received segments into a live HLS stream (with a
+    //  playout buffer) plus a gap-free replay of everything received.
+    // ═══════════════════════════════════════════════════════════
+
+    const ACTIVE_STREAM = new Set(['starting', 'streaming', 'stalled', 'stopping', 'draining']);
+    const QUALITY = {
+        low:    { resolution: '320x180',  fps: 10, bitrate_kbps: 150 },
+        medium: { resolution: '640x360',  fps: 15, bitrate_kbps: 400 },
+        high:   { resolution: '1280x720', fps: 25, bitrate_kbps: 1500 },
+    };
+    let streams = [];
+    let uploads = [];
+    let streamsTimer = null;
+    let dashTimer = null;
+    let dashOffset = 0;
+    const player = { sid: null, mode: 'live', hls: null, attached: false, clock: null };
+
+    async function fetchStreams() {
+        try {
+            streams = await apiFetch('/api/streams') || [];
+        } catch (e) { return; }
+        renderStreamList();
+        updateStreamHighlights();
+        if (player.sid !== null) refreshPlayer();
+    }
+
+    function startStreamsPolling() {
+        if (streamsTimer) return;
+        streamsTimer = setInterval(fetchStreams, 1500);
+    }
+
+    async function fetchUploads() {
+        try { uploads = await apiFetch('/api/streams/uploads') || []; }
+        catch (e) { uploads = []; }
+        const group = document.getElementById('video-uploads-group');
+        const select = document.getElementById('video-source');
+        const prev = select.value;
+        group.innerHTML = '';
+        for (const u of uploads) {
+            const opt = document.createElement('option');
+            opt.value = `file:${u.id}`;
+            const mb = (u.size / (1024 * 1024)).toFixed(1);
+            opt.textContent = `${u.filename} (${mb} MB)`;
+            group.appendChild(opt);
+        }
+        group.style.display = uploads.length ? '' : 'none';
+        if ([...select.options].some(o => o.value === prev)) select.value = prev;
+    }
+
+    function streamById(id) { return streams.find(s => s.id === id); }
+
+    function fmtMs(v) {
+        if (v === null || v === undefined) return '—';
+        return v >= 10000 ? `${(v / 1000).toFixed(1)} s` : `${v} ms`;
+    }
+
+    function pathText(s) {
+        return (s.path && s.path.length ? s.path : [s.src, s.dst]).map(n => `N${n}`).join(' → ');
+    }
+
+    function renderStreamList() {
+        const el = document.getElementById('stream-list');
+        if (!streams.length) {
+            el.innerHTML = '<p class="placeholder-text">No video streams</p>';
+            return;
+        }
+        el.innerHTML = streams.slice().reverse().map(s => {
+            const st = s.stats;
+            const lat = st.latency_ms && st.latency_ms.count ? fmtMs(st.recent_latency_ms) : '—';
+            const active = ACTIVE_STREAM.has(s.status);
+            const stopLabel = s.status === 'draining' ? 'Finish' : 'Stop';
+            const stopTitle = s.status === 'draining'
+                ? 'Stop waiting for bundles still in the network' : 'Stop the sender';
+            return `
+                <div class="stream-item ${player.sid === s.id ? 'watching' : ''}">
+                    <div class="stream-item-head">
+                        <span>#${s.id} ${pathText(s)}</span>
+                        <span class="chip chip-${s.status}">${s.status}</span>
+                    </div>
+                    ${s.error ? `<div class="stream-item-error">${escapeHtml(s.error)}</div>` : ''}
+                    <div class="stream-item-meta">
+                        ${st.received}/${st.sent} seg · ${st.in_flight} in flight · ${lat}
+                    </div>
+                    <div class="stream-item-actions">
+                        <button class="btn btn-sm" onclick="App.watchStream(${s.id})">▶ Watch</button>
+                        ${active ? `<button class="btn btn-sm btn-warning" title="${stopTitle}" onclick="App.stopStream(${s.id})">■ ${stopLabel}</button>` : ''}
+                        ${st.received ? `<a class="btn btn-sm" href="/api/streams/${s.id}/recording.ts" download title="Download everything received (MPEG-TS)">⤓</a>` : ''}
+                        <button class="btn btn-sm btn-danger" title="Delete stream" onclick="App.deleteStream(${s.id})">✕</button>
+                    </div>
+                </div>`;
+        }).join('');
+    }
+
+    function updateStreamHighlights() {
+        if (!cy) return;
+        cy.elements().removeClass('stream-path stream-stalled stream-src stream-dst');
+        for (const s of streams) {
+            if (!ACTIVE_STREAM.has(s.status)) continue;
+            const path = s.path && s.path.length ? s.path : [s.src, s.dst];
+            cy.getElementById(`n${s.src}`).addClass('stream-src');
+            cy.getElementById(`n${s.dst}`).addClass('stream-dst');
+            for (let i = 0; i + 1 < path.length; i++) {
+                const a = Math.min(path[i], path[i + 1]);
+                const b = Math.max(path[i], path[i + 1]);
+                const edge = cy.getElementById(`link_${a}-${b}`);
+                edge.addClass('stream-path');
+                if (s.status === 'stalled') edge.addClass('stream-stalled');
+            }
+        }
+        const animate = cy.edges('.stream-path').length > 0;
+        if (animate && !dashTimer) {
+            dashTimer = setInterval(() => {
+                dashOffset = (dashOffset + 2) % 1000;
+                cy.edges('.stream-path').style('line-dash-offset', -dashOffset);
+            }, 60);
+        } else if (!animate && dashTimer) {
+            clearInterval(dashTimer);
+            dashTimer = null;
+            cy.edges().removeStyle('line-dash-offset');
+        }
+    }
+
+    // ── Player ────────────────────────────────────────────────
+
+    function playlistUrl(sid, mode) {
+        return `/api/streams/${sid}/${mode === 'replay' ? 'replay' : 'live'}.m3u8`;
+    }
+
+    function destroyHls() {
+        if (player.hls) { player.hls.destroy(); player.hls = null; }
+        const video = document.getElementById('vp-video');
+        video.removeAttribute('src');
+        video.load();
+        player.attached = false;
+    }
+
+    function attachHls() {
+        const video = document.getElementById('vp-video');
+        const url = playlistUrl(player.sid, player.mode);
+        destroyHls();
+        if (window.Hls && Hls.isSupported()) {
+            const hls = new Hls({
+                liveSyncDurationCount: 2,
+                manifestLoadingMaxRetry: 6,
+                levelLoadingMaxRetry: 6,
+                fragLoadingMaxRetry: 6,
+            });
+            hls.on(Hls.Events.ERROR, (_, data) => {
+                if (!data.fatal || hls !== player.hls) return;
+                if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                    hls.recoverMediaError();
+                } else {
+                    setTimeout(() => { if (hls === player.hls) hls.startLoad(); }, 2000);
+                }
+            });
+            hls.loadSource(url);
+            hls.attachMedia(video);
+            player.hls = hls;
+        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            video.src = url;          // Safari: native HLS
+        } else {
+            setOverlay('This browser cannot play HLS video.');
+            return;
+        }
+        player.attached = true;
+        video.play().catch(() => {});
+    }
+
+    function setOverlay(text, banner = false) {
+        const el = document.getElementById('vp-overlay');
+        if (!text) { el.classList.add('hidden'); return; }
+        el.textContent = text;
+        el.classList.remove('hidden');
+        el.classList.toggle('banner', banner);
+    }
+
+    function setPlayerMode(mode) {
+        player.mode = mode;
+        document.querySelectorAll('.vp-tab').forEach(b =>
+            b.classList.toggle('active', b.dataset.mode === mode));
+        player.attached = false;
+        refreshPlayer();
+    }
+
+    // Keep the topology visible next to the (non-modal) player: fit the graph
+    // into the part of the canvas the player does not cover.
+    function fitGraphBesidePlayer() {
+        if (!cy || cy.nodes().length === 0) return;
+        const win = document.getElementById('video-player');
+        const box = document.getElementById('cy').getBoundingClientRect();
+        const pr = win.getBoundingClientRect();
+        const leftFree = pr.left - box.left;           // space left of the player
+        const width = leftFree > 220 ? leftFree : box.width;
+        const pad = 50;
+        const bb = cy.nodes().boundingBox();
+        const zoom = Math.max(cy.minZoom(), Math.min(1.4,
+            (width - 2 * pad) / Math.max(bb.w, 1), (box.height - 2 * pad) / Math.max(bb.h, 1)));
+        cy.animate({
+            zoom,
+            pan: {
+                x: (width - bb.w * zoom) / 2 - bb.x1 * zoom,
+                y: (box.height - bb.h * zoom) / 2 - bb.y1 * zoom,
+            },
+        }, { duration: 250 });
+    }
+
+    function openPlayer(sid, mode = 'live') {
+        if (player.sid !== sid) destroyHls();
+        const wasHidden = document.getElementById('video-player').classList.contains('hidden');
+        player.sid = sid;
+        document.getElementById('video-player').classList.remove('hidden');
+        if (wasHidden) fitGraphBesidePlayer();
+        setPlayerMode(mode);
+        if (!player.clock) player.clock = setInterval(updatePlayerClock, 500);
+        renderStreamList();
+    }
+
+    function closePlayer() {
+        destroyHls();
+        player.sid = null;
+        if (player.clock) { clearInterval(player.clock); player.clock = null; }
+        document.getElementById('video-player').classList.add('hidden');
+        renderStreamList();
+    }
+
+    function updatePlayerClock() {
+        const el = document.getElementById('vp-utc');
+        if (el) el.textContent = new Date().toISOString().substring(11, 19);
+    }
+
+    function refreshPlayer() {
+        const s = streamById(player.sid);
+        if (!s) { closePlayer(); return; }
+        document.getElementById('vp-title').textContent =
+            `#${s.id}  ${pathText(s)}  ·  ${s.config.resolution} @ ${s.config.fps} fps`;
+
+        // Live playback starts with a few segments buffered: each new one still
+        // has to cross the DTN path, the backend sync and a playlist reload, so
+        // starting on the very first segment would stutter.
+        const LIVE_START_SEGMENTS = 3;
+        const published = s.stats.published;
+        const ended = !ACTIVE_STREAM.has(s.status);
+        const canStart = player.mode === 'replay'
+            ? s.live_ready
+            : s.live_ready && (published >= LIVE_START_SEGMENTS || ended);
+        if (!canStart) {
+            setOverlay(s.status === 'error'
+                ? `Stream failed: ${s.error || 'unknown error'}`
+                : published
+                    ? `Buffering ${published}/${LIVE_START_SEGMENTS} segments…`
+                    : 'Waiting for the first segment to cross the network…');
+        } else {
+            if (!player.attached) attachHls();
+            if (player.mode === 'live' && s.status === 'stalled') {
+                setOverlay(`No new segments: ${s.stats.in_flight} still in the network. ` +
+                    'ION holds them until the link returns — playback then catches up.', true);
+            } else {
+                setOverlay(null);
+            }
+        }
+
+        const st = s.stats;
+        const lat = st.latency_ms || {};
+        const ratio = st.delivery_ratio === null ? '—' : `${Math.round(st.delivery_ratio * 100)}%`;
+        const cell = (label, value, title = '') =>
+            `<div title="${title}"><div class="vp-stat-label">${label}</div><div class="vp-stat-value">${value}</div></div>`;
+        const notes = [...(s.warnings || [])];
+        if (s.status === 'draining') notes.unshift('Sender done — waiting for bundles still in the network (until they arrive or their TTL ends).');
+        if (st.beyond_ttl) notes.push(`${st.beyond_ttl} segment(s) arrived after their TTL (they were already in a TCP buffer when the link went down).`);
+        document.getElementById('vp-stats').innerHTML = [
+            cell('Status', `<span class="chip chip-${s.status}">${s.status}</span>`),
+            cell('Delivered', `${st.received}/${st.sent} (${ratio})`, 'Segments received / handed to ION by the sender'),
+            cell('In flight', st.in_flight + (st.oldest_in_flight_s !== null && st.oldest_in_flight_s >= 1
+                    ? ` (${st.oldest_in_flight_s.toFixed(1)} s)` : ''),
+                'Sent but not yet received: stored somewhere along the DTN path (age of the oldest)'),
+            cell('Lost', st.lost, 'Never arrived (counted once the stream has drained)'),
+            cell('Latency', fmtMs(st.recent_latency_ms), 'Bundle transfer time, average of the last 5 segments'),
+            cell('Avg / p95', `${fmtMs(lat.avg)} / ${fmtMs(lat.p95)}`),
+            cell('Max', fmtMs(lat.max)),
+            cell('Throughput', `${st.throughput_kbps} kbit/s`),
+            cell('Late', st.late, 'Arrived after live playback had skipped them (present in Replay)'),
+            cell('Skipped', st.skipped_live, 'Gaps live playback skipped after waiting the playout delay'),
+            cell('Playout', `${s.playout_delay}s`, 'How long live playback waits for a missing segment'),
+            cell('UTC now', '<span id="vp-utc"></span>', 'Compare with the capture time burned into the video'),
+            notes.length ? `<div class="vp-wide">${notes.map(escapeHtml).join('<br>')}</div>` : '',
+        ].join('');
+        updatePlayerClock();
+    }
+
+    function initPlayerUi() {
+        document.getElementById('vp-close').addEventListener('click', closePlayer);
+        document.querySelectorAll('.vp-tab').forEach(b =>
+            b.addEventListener('click', () => setPlayerMode(b.dataset.mode)));
+
+        // Drag the floating player by its header.
+        const win = document.getElementById('video-player');
+        const handle = document.getElementById('vp-drag');
+        handle.addEventListener('mousedown', (e) => {
+            if (e.target.closest('button')) return;
+            e.preventDefault();
+            const parent = win.offsetParent.getBoundingClientRect();
+            const start = win.getBoundingClientRect();
+            const dx = e.clientX - start.left, dy = e.clientY - start.top;
+            const move = (ev) => {
+                const x = Math.max(0, Math.min(ev.clientX - dx - parent.left, parent.width - start.width));
+                const y = Math.max(0, Math.min(ev.clientY - dy - parent.top, parent.height - 40));
+                win.style.left = `${x}px`;
+                win.style.top = `${y}px`;
+                win.style.right = 'auto';
+            };
+            const up = () => {
+                document.removeEventListener('mousemove', move);
+                document.removeEventListener('mouseup', up);
+            };
+            document.addEventListener('mousemove', move);
+            document.addEventListener('mouseup', up);
+        });
+
+        // Source select: "Upload a video file…" opens the file picker.
+        const select = document.getElementById('video-source');
+        let lastSource = select.value;
+        select.addEventListener('change', () => {
+            if (select.value === 'upload') {
+                select.value = lastSource;
+                document.getElementById('video-file-input').click();
+            } else {
+                lastSource = select.value;
+            }
+        });
+        document.getElementById('video-file-input').addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            e.target.value = '';
+            if (file) App.uploadVideo(file).then(id => {
+                if (id) { select.value = `file:${id}`; lastSource = select.value; }
+            });
+        });
+        document.getElementById('btn-video-start').addEventListener('click', App.startStream);
+    }
+
+    const VideoActions = {
+        async startStream() {
+            const src = parseInt(document.getElementById('video-src').value);
+            const dst = parseInt(document.getElementById('video-dst').value);
+            if (!src || !dst) { toast('Select source and destination nodes', 'error'); return; }
+            if (src === dst) { toast('Source and destination must differ', 'error'); return; }
+            const sourceVal = document.getElementById('video-source').value;
+            const body = {
+                src, dst,
+                ...QUALITY[document.getElementById('video-quality').value],
+                duration_seconds: parseInt(document.getElementById('video-duration').value) || 0,
+                segment_seconds: parseFloat(document.getElementById('video-segment').value) || 2,
+                ttl_seconds: parseInt(document.getElementById('video-ttl').value) || 600,
+                priority: parseInt(document.getElementById('video-priority').value),
+                audio: document.getElementById('video-audio').checked,
+                auto_route: document.getElementById('video-autoroute').checked,
+            };
+            const playout = document.getElementById('video-playout').value;
+            if (playout !== '') body.playout_delay_seconds = parseFloat(playout);
+            if (sourceVal.startsWith('file:')) {
+                body.source = 'file';
+                body.upload_id = sourceVal.slice(5);
+            } else {
+                body.source = 'testsrc';
+                body.pattern = sourceVal.replace('pattern:', '');
+            }
+            return runMutation(async () => {
+                showLoading('Starting Stream', `N${src} → N${dst}: starting receiver and encoder…`);
+                const s = await apiPost('/api/streams', body);
+                toast(`Stream #${s.id} started: ${pathText(s)}`, 'success');
+                await fetchStreams();
+                openPlayer(s.id, 'live');
+            });
+        },
+
+        async stopStream(id) {
+            return runMutation(async () => {
+                const s = streamById(id);
+                showLoading(s && s.status === 'draining' ? 'Finishing Stream' : 'Stopping Stream',
+                    `#${id}: stopping…`);
+                await apiPost(`/api/streams/${id}/stop`);
+                await fetchStreams();
+            });
+        },
+
+        async deleteStream(id) {
+            if (!confirm(`Delete stream #${id} and its recording?`)) return;
+            return runMutation(async () => {
+                showLoading('Deleting Stream', `#${id}: stopping agents, removing files…`);
+                await apiDelete(`/api/streams/${id}`);
+                if (player.sid === id) closePlayer();
+                toast(`Stream #${id} deleted`, 'info');
+                await fetchStreams();
+            });
+        },
+
+        watchStream(id) { openPlayer(id, 'live'); },
+
+        async uploadVideo(file) {
+            let newId = null;
+            await runMutation(async () => {
+                showLoading('Uploading Video', `${file.name} (${(file.size / 1048576).toFixed(1)} MB)…`);
+                const fd = new FormData();
+                fd.append('file', file, file.name);
+                const meta = await apiFetch('/api/streams/uploads', { method: 'POST', body: fd });
+                newId = meta.id;
+                toast(`Uploaded ${meta.filename}`, 'success');
+                await fetchUploads();
+            });
+            return newId;
+        },
+    };
 
     const App = {
         async addNode() {
@@ -1601,6 +2043,7 @@
         },
     };
 
+    Object.assign(App, VideoActions);
     window.App = App;
 
     // ═══════════════════════════════════════════════════════════
@@ -1721,7 +2164,7 @@
 
         // Connection indicator + gate mutating buttons on connection health.
         ensureConnIndicator();
-        ['btn-add-node', 'btn-link-mode', 'btn-send', 'btn-cleanup',
+        ['btn-add-node', 'btn-link-mode', 'btn-send', 'btn-cleanup', 'btn-video-start',
          'btn-set-exits', 'btn-clear-exits', 'btn-import'].forEach(id => {
             const el = document.getElementById(id);
             if (el) el.dataset.mutating = 'true';
@@ -1735,6 +2178,12 @@
         // Bundle stats
         startStatsPolling();
         attachStatsSync();
+
+        // Video streaming
+        initPlayerUi();
+        fetchUploads();
+        fetchStreams();
+        startStreamsPolling();
 
         console.log('[DTN-Manager] Ready');
     });
